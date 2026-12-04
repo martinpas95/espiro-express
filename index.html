@@ -137,7 +137,7 @@
   var foot = document.getElementById('foot');
   var STORAGE_KEY = 'espiroExpressApiKey';
   var MODEL = 'gemini-3.5-flash-lite';
-  var APP_VERSION = '2026-11-26-lin';
+  var APP_VERSION = '2026-12-03-lectura';
 
   // ---- registro de fallas: nunca guardar clave, nombre de archivo ni valores del paciente ----
   var LOG_KEY = 'espiroExpressErrorLog';
@@ -178,12 +178,19 @@
     var msg = err.name === 'SyntaxError' ? 'respuesta de Gemini con formato inválido' : sanitize(err.message);
     return (err.name || 'Error') + (err.status ? ' HTTP ' + err.status : '') + (err.stage ? ' en ' + err.stage : '') + ': ' + msg;
   }
+  function envLine(run){
+    var m = window.performance && performance.memory;
+    var mem = m ? Math.round(m.usedJSHeapSize / 1048576) + '/' + Math.round(m.jsHeapSizeLimit / 1048576) + ' MB' : 'n/d';
+    return 'origen: ' + run.origin + ' · pestaña: ' + document.visibilityState + ' · memoria JS: ' + mem +
+      ' · núcleos: ' + (navigator.hardwareConcurrency || 'n/d') + ' · RAM: ' + (navigator.deviceMemory || 'n/d') + ' GB';
+  }
   function runLines(run, extra){
     return [
       'etapa: ' + busyStage + ' · duró ' + Math.round((Date.now() - run.start) / 1000) + 's',
       'archivo: ' + run.type + ', ' + Math.round(run.size / 1024) + ' KB',
+      envLine(run),
       'intentos: ' + (run.attempts.length ? run.attempts.join(' | ') : 'ninguno terminado')
-    ].concat(extra || []);
+    ].concat(run.readInfo ? ['lectura: ' + run.readInfo] : []).concat(extra || []);
   }
   function missingFields(d){
     var keys = ['fecha','fev1_fvc_pct','fev1_L','fev1_pct_teor','fev1_z','fvc_L','fvc_pct_teor','fvc_z'];
@@ -340,13 +347,13 @@
 
     zone.addEventListener('click', function(){ fileInput.click(); });
     zone.addEventListener('keydown', function(e){ if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); fileInput.click(); } });
-    fileInput.addEventListener('change', function(){ if(this.files && this.files[0]) handleFile(this.files[0]); this.value = ''; });
+    fileInput.addEventListener('change', function(){ if(this.files && this.files[0]) handleFile(this.files[0], [], 'adjunto'); this.value = ''; });
     ['dragover','dragenter'].forEach(function(evt){ zone.addEventListener(evt, function(e){ e.preventDefault(); zone.classList.add('drag'); }); });
     ['dragleave','drop'].forEach(function(evt){ zone.addEventListener(evt, function(){ zone.classList.remove('drag'); }); });
     zone.addEventListener('drop', function(e){
       e.preventDefault();
       var f = e.dataTransfer.files && e.dataTransfer.files[0];
-      if(f) handleFile(f);
+      if(f) handleFile(f, [], 'arrastrado');
     });
   }
 
@@ -358,7 +365,9 @@
     for(var i=0;i<items.length;i++){
       if(items[i].type.indexOf('image/') === 0){
         var blob = items[i].getAsFile();
-        if(blob){ handleFile(blob); e.preventDefault(); }
+        var alts = [];
+        try{ alts = Array.prototype.slice.call(e.clipboardData.files || []).filter(function(f){ return f !== blob; }); }catch(err){}
+        if(blob){ handleFile(blob, alts, 'pegado'); e.preventDefault(); }
         break;
       }
     }
@@ -386,7 +395,7 @@
 
   var busyTimer = null;
   var currentController = null;
-  var lastFile = null;
+  var lastFile = null, lastAlts = [], lastOrigin = 'reintento', lastPrepared = null;
   var runCounter = 0;
   var busyStage = '';
   var busyStart = 0;
@@ -445,7 +454,7 @@
     document.getElementById('resetBtn').addEventListener('click', function(e){ e.stopPropagation(); resetZone(); });
     document.getElementById('reportBtn').addEventListener('click', function(e){ e.stopPropagation(); copyText(logReport(), this); });
     var retryBtn = document.getElementById('retryBtn');
-    if(retryBtn) retryBtn.addEventListener('click', function(e){ e.stopPropagation(); if(lastFile) handleFile(lastFile); });
+    if(retryBtn) retryBtn.addEventListener('click', function(e){ e.stopPropagation(); if(lastFile) handleFile(lastFile, lastAlts, 'reintento'); });
   }
   function resetZone(){
     clearInterval(busyTimer);
@@ -455,27 +464,62 @@
     zone.innerHTML = idleInner();
   }
 
-  function blobToBase64(blob){
+  function bytesToBase64(buf){
+    var bytes = new Uint8Array(buf), parts = [];
+    for(var i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+    return btoa(parts.join(''));
+  }
+
+  // Lee el mismo archivo de varias formas a la vez; gana la primera que responda.
+  function readAny(sources){
     return new Promise(function(resolve, reject){
-      var reader = new FileReader();
-      reader.onload = function(){ resolve(String(reader.result).split(',')[1]); };
-      reader.onerror = function(){
-        var e = new Error('archivo-ilegible');
-        if(reader.error) e.stage = reader.error.name;
-        reject(e);
-      };
-      reader.readAsDataURL(blob);
+      var pending = sources.length * 3, done = false, errs = [];
+      function ok(b64, how){
+        if(done) return;
+        if(!b64){ fail(how, 'vacio'); return; }
+        done = true; resolve({ b64: b64, how: how });
+      }
+      function fail(how, e){
+        errs.push(how + ' ' + ((e && e.name) || e));
+        if(--pending === 0 && !done){ done = true; var er = new Error('archivo-ilegible'); er.detail = errs.join(' | '); reject(er); }
+      }
+      sources.forEach(function(src){
+        var t = src.tag, b = src.blob;
+        try{
+          var r = new FileReader();
+          r.onload = function(){ ok(String(r.result).split(',')[1], t + '/FileReader'); };
+          r.onerror = function(){ fail(t + '/FileReader', r.error); };
+          r.readAsDataURL(b);
+        }catch(e){ fail(t + '/FileReader', e); }
+        try{ b.arrayBuffer().then(function(x){ ok(bytesToBase64(x), t + '/arrayBuffer'); }, function(e){ fail(t + '/arrayBuffer', e); }); }catch(e){ fail(t + '/arrayBuffer', e); }
+        try{ new Response(b).arrayBuffer().then(function(x){ ok(bytesToBase64(x), t + '/Response'); }, function(e){ fail(t + '/Response', e); }); }catch(e){ fail(t + '/Response', e); }
+      });
     });
   }
 
-  // El archivo se manda tal cual: reprocesarlo con canvas/pdf.js se colgaba en la PC del sanatorio.
+  // El archivo se manda tal cual a Gemini (reprocesarlo con canvas/pdf.js se colgaba en la PC del sanatorio).
   var MAX_BYTES = 14 * 1024 * 1024;
-  function prepareFile(file){
+  function copyOf(b, tag){ return { tag: tag, blob: b.slice(0, b.size, b.type) }; }
+  function prepareFile(file, alts, signal, info){
     if(file.size > MAX_BYTES) return Promise.reject(new Error('archivo-grande'));
     var type = file.type || (/\.pdf$/i.test(file.name || '') ? 'application/pdf' : 'image/png');
-    return blobToBase64(file).then(function(b64){
-      if(!b64) throw new Error('archivo-ilegible');
-      return { base64: b64, mediaType: type };
+    var t0 = Date.now();
+    function round1(){ return readAny([{ tag: 'original', blob: file }, copyOf(file, 'copia')]); }
+    function round2(){
+      var src = [copyOf(file, 'copia2')];
+      (alts || []).forEach(function(a, i){ src.push({ tag: 'portapapeles' + (i + 1), blob: a }); });
+      return readAny(src);
+    }
+    return guard(round1, signal, 6000, 'leer').catch(function(e){
+      if(e.name === 'AbortError') throw e;
+      info.push('ronda 1: ' + (e.detail || 'sin respuesta de ningún método en 6s'));
+      return guard(round2, signal, 8000, 'leer');
+    }).then(function(r){
+      info.push('leído por ' + r.how + ' en ' + (Date.now() - t0) + ' ms');
+      return { base64: r.b64, mediaType: type, ms: Date.now() - t0 };
+    }, function(e){
+      if(e.name !== 'AbortError'){ info.push('ronda 2: ' + (e.detail || 'sin respuesta de ningún método en 8s')); e.detail = info.join(' | '); }
+      throw e;
     });
   }
 
@@ -544,7 +588,7 @@
     if(err && err.status >= 500) return 'El servidor de Gemini está saturado (error ' + err.status + ') — tocá Reintentar en unos segundos.';
     if(err && err.message === 'no-json') return 'No se pudo interpretar la respuesta. Probá de nuevo.';
     if(err && err.name === 'AbortError') return 'Cancelado.';
-    if(err && (err.message === 'archivo-ilegible' || (err.name === 'TimeoutError' && err.stage === 'leer'))) return 'Esta PC no pudo abrir el archivo. Cerrá Chrome por completo, volvé a abrirlo y probá de nuevo.';
+    if(err && (err.message === 'archivo-ilegible' || (err.name === 'TimeoutError' && err.stage === 'leer'))) return 'Esta PC no pudo leer la captura. Volvé a pegarla (Ctrl+V) o adjuntala de nuevo. Si sigue, cerrá Chrome por completo y abrilo.';
     if(err && err.message === 'archivo-grande') return 'El archivo es demasiado grande. Usá una captura de pantalla de la tabla.';
     if(err && err.name === 'TimeoutError') return 'Gemini no respondió después de 3 intentos — es la conexión del sanatorio hacia Google. Tocá Reintentar o probá desde otra red.';
     if(err && /Failed to fetch|NetworkError|Load failed/i.test(err.message || '')) return 'No hay conexión con el servidor de Gemini (¿la red del sanatorio lo bloquea?). Revisá tu internet y tocá Reintentar.';
@@ -593,21 +637,24 @@
     return attempt(1);
   }
 
-  function handleFile(file){
+  function handleFile(file, alts, origin){
     var apiKey = getKey();
     if(!apiKey){ renderKeySetup(); return; }
     if(currentController) currentController.abort();
     var myRun = ++runCounter;
-    lastFile = file;
+    lastFile = file; lastAlts = alts || [];
     busyStage = 'Leyendo el archivo';
     renderBusy();
     var controller = new AbortController();
     currentController = controller;
     var sig = controller.signal;
     function stale(){ return myRun !== runCounter; }
-    var run = { start: Date.now(), type: file.type || 'sin tipo', size: file.size, attempts: [] };
+    var run = { start: Date.now(), type: file.type || 'sin tipo', size: file.size, attempts: [], origin: origin || 'desconocido', readInfo: '' };
+    var readNotes = [];
 
-    guard(function(){ return prepareFile(file); }, sig, 20000, 'leer').then(function(prepared){
+    var reuse = lastPrepared && lastPrepared.file === file;
+    (reuse ? Promise.resolve(lastPrepared.data) : prepareFile(file, lastAlts, sig, readNotes)).then(function(prepared){
+      if(!reuse){ lastPrepared = { file: file, data: prepared }; run.readInfo = readNotes.join(' | '); if(prepared.ms > 2000) logEvent('LECTURA LENTA (funcionó)', runLines(run)); }
       setStage('Enviando a Gemini');
       return askGemini(apiKey, prepared, sig, function(n){
         setStage(n === 1 ? 'Esperando a Gemini' : 'Sin respuesta, reintentando (' + n + '/' + MAX_ATTEMPTS + ')');
@@ -626,6 +673,7 @@
     }).catch(function(err){
       if(stale()) return;
       currentController = null;
+      if(!run.readInfo && err && err.detail) run.readInfo = err.detail;
       logEvent(err && err.name === 'AbortError' ? 'CANCELADO' : 'ERROR', runLines(run, ['motivo: ' + describeError(err)]));
       renderErr(errorMessageFor(err));
     });
